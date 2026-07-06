@@ -1,0 +1,104 @@
+# ============================================================
+# finreg-embed pipeline configuration
+# Every field can be overridden with env vars: FINREG_<SECTION>__<FIELD>
+# e.g. FINREG_TRAIN__EPOCHS=2  FINREG_OPENSEARCH__HOSTS='["https://os:9200"]'
+# ============================================================
+
+opensearch:
+  hosts: ["https://localhost:9200"]
+  # user/password come from env: FINREG_OPENSEARCH__USER / __PASSWORD
+  verify_certs: true
+  ca_certs: null                # path to CA bundle if internal PKI
+  timeout: 60
+  max_retries: 5
+
+extract:
+  source_index: "documents"     # your existing index
+  text_fields: ["title", "body"]   # concatenated into `text`
+  title_field: "title"
+  meta_fields: ["doc_type", "regulation", "language", "published_at"]
+  query_filter: null            # optional OpenSearch query DSL (JSON) to subset
+  page_size: 500
+  pit_keep_alive: "5m"
+  output_path: "data/corpus.jsonl"
+  checkpoint_path: "data/.extract_checkpoint.json"
+
+dataset:
+  corpus_path: "data/corpus.jsonl"
+  output_dir: "data"
+  # --- chunking ---
+  chunk_size_tokens: 350
+  chunk_overlap_tokens: 50
+  min_chunk_chars: 200
+  # --- query sources ---
+  query_log_path: null          # JSONL: {"query": "...", "clicked_doc_id": "..."}
+  synthetic_queries_per_chunk: 2
+  max_chunks_for_synthesis: 20000   # cost control for LLM calls
+  llm_model: "claude-sonnet-4-6"
+  llm_max_concurrency: 8
+  # domain steering for synthetic queries — edit for your supervisor's jargon
+  domain_prompt: >
+    The passages come from financial supervisory and regulatory documents
+    (banking supervision, prudential regulation, AML/CFT, reporting,
+    e.g. BaFin circulars, MaRisk, BAIT, CRR/CRD, EBA guidelines, Solvency II).
+    Write queries the way supervisors, compliance officers and bank risk
+    managers actually search: use domain terminology, abbreviations, section
+    references and German or English matching the passage language.
+  # --- hard negative mining ---
+  base_model: "Snowflake/snowflake-arctic-embed-l-v2.0"
+  negatives_per_query: 6
+  bm25_candidates: 50
+  dense_candidates: 50
+  negative_rank_range: [4, 40]  # skip near-duplicates of the positive
+  dedup_threshold: 0.95         # cosine sim above which a candidate is treated as positive-duplicate, not negative
+  # --- split (by document id, not by pair) ---
+  dev_fraction: 0.05
+  test_fraction: 0.05
+  seed: 42
+
+train:
+  base_model: "Snowflake/snowflake-arctic-embed-l-v2.0"
+  output_dir: "models/finreg-arctic-l-v2"
+  epochs: 1
+  per_device_batch_size: 32     # MNRL benefits from large batches; raise on A100
+  gradient_accumulation_steps: 2
+  learning_rate: 2.0e-5
+  warmup_ratio: 0.1
+  max_seq_length: 512
+  fp16: true
+  bf16: false                   # set true on Ampere+; overrides fp16
+  matryoshka_dims: [1024, 512, 256]   # set null to disable MatryoshkaLoss
+  eval_steps: 250
+  save_steps: 250
+  logging_steps: 25
+  seed: 42
+
+evaluate:
+  test_path: "data/test.jsonl"
+  corpus_path: "data/corpus_chunks.jsonl"
+  batch_size: 64
+  ndcg_gate: true               # reindex --require-eval reads eval_report.json
+
+reindex:
+  model_path: "models/finreg-arctic-l-v2"   # or HF id of the fine-tuned model
+  target_index_prefix: "documents-finreg"   # actual index: <prefix>-<yyyymmddHHMM>
+  alias: "documents-semantic"
+  # --- vector layout (OpenSearch 3.5+) ---
+  # Scenario A (~1M vectors):   mode=in_memory, embedding_dim=1024
+  #   -> faiss HNSW + fp16 scalar quantization (fast on 3.5 bulk-SIMD, ~50% RAM)
+  # Scenario B (~500M vectors): mode=on_disk, embedding_dim=256 (matryoshka)
+  #   -> disk-based search + compression_level, two-phase rescoring at query time
+  mode: "in_memory"             # in_memory | on_disk
+  embedding_dim: 1024           # must match model or a trained matryoshka dim
+  space_type: "innerproduct"    # vectors are L2-normalized -> IP == cosine, faster
+  engine: "faiss"
+  ef_construction: 256
+  m: 32
+  compression_level: "16x"      # on_disk only: 4x|8x|16x|32x (32x = BBQ on 3.6)
+  oversample_factor: 2.0        # on_disk only: query-time rescoring oversampling
+  derived_source: true          # don't store raw vectors in _source (3.x GA)
+  number_of_shards: 2           # scenario B: raise to 16-32 (~10-50M vectors/shard)
+  number_of_replicas: 1
+  bulk_batch_size: 200
+  embed_batch_size: 64
+  keep_old_indices: 2

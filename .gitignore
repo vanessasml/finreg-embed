@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+data/
+models/
+eval_report.json
+.ipynb_checkpoints/
